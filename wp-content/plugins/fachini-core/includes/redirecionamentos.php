@@ -62,6 +62,11 @@ function fachini_mapa_redirecionamentos() {
 		'/site/maquinas/meia-cana'                              => '/perfiladeiras/coberturas-e-fechamentos/porta-metalica/',
 		'/site/maquinas/perfiladeira-para-chapa-frisada-em-v'   => '/perfiladeiras/coberturas-e-fechamentos/chapa-frisada-v/',
 		'/site/maquinas/cumeeira'                               => '/perfiladeiras/acessorios/prensa-cumeeira/',
+		// Achados no monitor de 404 depois do lançamento (23/11/2026).
+		'/site/index.html'                                      => '/',
+		'/site/categorias/dobradeiras'                          => '/calhas/',
+		'/site/categorias/acessorios'                           => '/calhas/acessorios/',
+		'/site/maquinas/dobradeira-de-regua-lisa-fachini'       => '/calhas/dobradeiras-regua-lisa/',
 		'/site/tdu'                                             => '/termos-de-uso/',
 		'/site/tdu/uso'                                         => '/termos-de-uso/',
 		'/site/tdu/privacidade'                                 => '/politica-de-privacidade/',
@@ -277,6 +282,11 @@ function fachini_redirecionar_site_antigo() {
 	$mapa = fachini_mapa_redirecionamentos();
 	if ( isset( $mapa[ $caminho ] ) ) {
 		$destino = $mapa[ $caminho ];
+	} elseif ( preg_match( '#^/site/(maquinas|categorias)/[^/]+$#', $caminho ) ) {
+		// Máquina ou categoria antiga que não está no mapa: a listagem, em vez
+		// de 404. Arquivos do site antigo (site/ngsw.json etc.) seguem em 404,
+		// e é isso que faz o navegador de quem já visitou largar o app antigo.
+		$destino = '/maquinas/';
 	}
 
 	if ( null === $destino ) {
