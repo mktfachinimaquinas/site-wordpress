@@ -23,12 +23,20 @@ define( 'FACHINI_BUSCA_CLASSE', 'fachini-busca-item' );
 
 /**
  * A busca do site procura só entre as máquinas.
+ *
+ * Além de limitar às máquinas, liga a busca "inteligente": o termo é comparado
+ * com um índice que juntamos para cada máquina (título, série, descrição,
+ * especificações, nomes de modelos, modelos ligados e categorias), incluindo
+ * uma versão "espremida" dos códigos. Assim "TP40/980", "TP 40/980" e
+ * "tp-40-980" encontram a mesma máquina. Ver o bloco "Índice de busca" abaixo.
  */
 function fachini_busca_so_maquinas( $consulta ) {
 	if ( is_admin() || ! $consulta->is_main_query() || ! $consulta->is_search() ) {
 		return;
 	}
 	$consulta->set( 'post_type', 'maquina' );
+	add_filter( 'posts_join', 'fachini_busca_join', 10, 2 );
+	add_filter( 'posts_search', 'fachini_busca_where', 10, 2 );
 }
 add_action( 'pre_get_posts', 'fachini_busca_so_maquinas' );
 
@@ -176,4 +184,268 @@ function fachini_busca_topo() {
 		. ( $resumo ? '<p class="fachini-busca-topo__total">' . esc_html( $resumo ) . '</p>' : '' )
 		. fachini_busca_form( 'fachini-busca-resultados' )
 		. '</div>';
+}
+
+/* -------------------------------------------------------------------------
+ * Índice de busca (C1 — "a busca não encontra alguns códigos")
+ *
+ * A busca padrão do WordPress só olha o título e o conteúdo do post. Códigos e
+ * medidas da máquina moram nos campos (especificações, nomes de modelos) e nas
+ * categorias, então não eram encontrados. Aqui montamos, para cada máquina, um
+ * texto de índice guardado em dois campos ocultos:
+ *   _fachini_busca_norm   — texto normalizado (minúsculas, sem acento, só
+ *                           letras/números separados por espaço) + sinônimos.
+ *   _fachini_busca_squash — o mesmo, mas sem espaço nenhum, para casar códigos
+ *                           escritos de formas diferentes (TP40/980 = TP 40/980).
+ *
+ * O índice é refeito ao salvar a máquina e uma vez a cada versão do plugin.
+ * ---------------------------------------------------------------------- */
+
+/**
+ * Nomes dos campos de índice.
+ */
+define( 'FACHINI_BUSCA_META_NORM', '_fachini_busca_norm' );
+define( 'FACHINI_BUSCA_META_SQUASH', '_fachini_busca_squash' );
+
+/**
+ * Palavras curtas e genéricas que não ajudam a diferenciar uma máquina.
+ */
+function fachini_busca_stopwords() {
+	return array( 'de', 'da', 'do', 'das', 'dos', 'com', 'para', 'por', 'em', 'na', 'no', 'ao', 'os', 'as', 'um', 'uma', 'ou', 'the' );
+}
+
+/**
+ * Lê um campo da máquina (ACF se houver; senão o meta cru).
+ */
+function fachini_busca_campo( $nome, $post_id ) {
+	return function_exists( 'get_field' ) ? get_field( $nome, $post_id ) : get_post_meta( $post_id, $nome, true );
+}
+
+/**
+ * Transforma qualquer valor (texto, lista, post) em texto simples.
+ */
+function fachini_busca_stringify( $valor ) {
+	if ( is_array( $valor ) ) {
+		$saida = '';
+		foreach ( $valor as $item ) {
+			$saida .= ' ' . fachini_busca_stringify( $item );
+		}
+		return $saida;
+	}
+	if ( $valor instanceof WP_Post ) {
+		return $valor->post_title;
+	}
+	if ( is_object( $valor ) ) {
+		return isset( $valor->name ) ? (string) $valor->name : '';
+	}
+	return (string) $valor;
+}
+
+/**
+ * Normaliza: minúsculas, sem acento, só letras e números separados por espaço.
+ */
+function fachini_busca_normaliza( $texto ) {
+	$texto = (string) $texto;
+	if ( function_exists( 'remove_accents' ) ) {
+		$texto = remove_accents( $texto );
+	}
+	$texto = function_exists( 'mb_strtolower' ) ? mb_strtolower( $texto, 'UTF-8' ) : strtolower( $texto );
+	$texto = preg_replace( '/[^a-z0-9]+/', ' ', $texto );
+	return trim( preg_replace( '/\s+/', ' ', (string) $texto ) );
+}
+
+/**
+ * Sinônimos simples: quando uma palavra aparece, acrescenta variações para que
+ * a máquina também seja encontrada por elas. Lista curta e conservadora; dá
+ * para ampliar aqui no futuro.
+ */
+function fachini_busca_sinonimos( $norm ) {
+	$mapa = array(
+		'desbobinador'   => 'desbobinadeira bobinadeira',
+		'desbobinadeira' => 'desbobinador',
+		'cumeeira'       => 'cumieira espigao',
+		'forro'          => 'forracao forramento',
+		'calha'          => 'calhas rufo rufos',
+		'telha'          => 'telhas telhado cobertura',
+		'perfiladeira'   => 'perfiladora laminadora',
+		'guilhotina'     => 'tesoura',
+		'dobradeira'     => 'viradeira',
+	);
+	$extra = array();
+	foreach ( $mapa as $chave => $adiciona ) {
+		if ( false !== strpos( ' ' . $norm . ' ', ' ' . $chave . ' ' ) ) {
+			$extra[] = $adiciona;
+		}
+	}
+	return $extra ? ' ' . implode( ' ', $extra ) : '';
+}
+
+/**
+ * Junta todo o texto pesquisável de uma máquina.
+ */
+function fachini_busca_texto( $post_id ) {
+	$partes   = array();
+	$partes[] = get_the_title( $post_id );
+
+	foreach ( array( 'modelo_serie', 'descricao_curta', 'especificacoes', 'titulo_modelos' ) as $campo ) {
+		$partes[] = fachini_busca_stringify( fachini_busca_campo( $campo, $post_id ) );
+	}
+	for ( $n = 1; $n <= 6; $n++ ) {
+		$partes[] = fachini_busca_stringify( fachini_busca_campo( 'modelo_' . $n . '_nome', $post_id ) );
+	}
+	for ( $n = 1; $n <= 2; $n++ ) {
+		$partes[] = fachini_busca_stringify( fachini_busca_campo( 'aplicacao_' . $n . '_legenda', $post_id ) );
+	}
+
+	$partes[] = get_post_field( 'post_excerpt', $post_id );
+	$partes[] = wp_strip_all_tags( (string) get_post_field( 'post_content', $post_id ) );
+
+	if ( function_exists( 'fachini_maquina_modelos_ligados' ) ) {
+		foreach ( (array) fachini_maquina_modelos_ligados( $post_id ) as $modelo ) {
+			$partes[] = fachini_busca_stringify( $modelo );
+		}
+	}
+
+	$termos = wp_get_post_terms( $post_id, 'categoria_maquina', array( 'fields' => 'all' ) );
+	if ( ! is_wp_error( $termos ) ) {
+		foreach ( $termos as $termo ) {
+			if ( is_object( $termo ) && isset( $termo->name ) ) {
+				$partes[] = $termo->name;
+			}
+		}
+	}
+
+	return implode( ' ', array_filter( array_map( 'trim', $partes ) ) );
+}
+
+/**
+ * (Re)grava o índice de uma máquina.
+ */
+function fachini_busca_indexar( $post_id ) {
+	$post_id = (int) $post_id;
+	if ( ! $post_id || 'maquina' !== get_post_type( $post_id ) ) {
+		return;
+	}
+	if ( wp_is_post_revision( $post_id ) || wp_is_post_autosave( $post_id ) ) {
+		return;
+	}
+
+	$norm = fachini_busca_normaliza( fachini_busca_texto( $post_id ) );
+	$norm = trim( preg_replace( '/\s+/', ' ', $norm . fachini_busca_sinonimos( $norm ) ) );
+
+	update_post_meta( $post_id, FACHINI_BUSCA_META_NORM, $norm );
+	update_post_meta( $post_id, FACHINI_BUSCA_META_SQUASH, str_replace( ' ', '', $norm ) );
+}
+add_action( 'save_post_maquina', 'fachini_busca_indexar', 20 );
+
+/**
+ * Salvar pelos campos (ACF) também refaz o índice.
+ */
+function fachini_busca_indexar_acf( $post_id ) {
+	if ( is_numeric( $post_id ) ) {
+		fachini_busca_indexar( (int) $post_id );
+	}
+}
+add_action( 'acf/save_post', 'fachini_busca_indexar_acf', 20 );
+
+/**
+ * Refaz o índice de todas as máquinas. Devolve quantas foram processadas.
+ */
+function fachini_busca_reindexar_tudo() {
+	$ids = get_posts(
+		array(
+			'post_type'      => 'maquina',
+			'post_status'    => 'any',
+			'posts_per_page' => -1,
+			'fields'         => 'ids',
+			'no_found_rows'  => true,
+		)
+	);
+	foreach ( $ids as $id ) {
+		fachini_busca_indexar( $id );
+	}
+	return count( $ids );
+}
+
+/**
+ * Uma vez por versão do plugin, reconstrói o índice (no painel, sem atrasar a
+ * página: roda no fim da requisição).
+ */
+function fachini_busca_indice_na_versao() {
+	if ( ! is_admin() || wp_doing_ajax() ) {
+		return;
+	}
+	if ( get_option( 'fachini_busca_indice_versao' ) === FACHINI_CORE_VERSION ) {
+		return;
+	}
+	add_action(
+		'shutdown',
+		function () {
+			fachini_busca_reindexar_tudo();
+			update_option( 'fachini_busca_indice_versao', FACHINI_CORE_VERSION );
+		}
+	);
+}
+add_action( 'admin_init', 'fachini_busca_indice_na_versao', 99 );
+
+/**
+ * Junta os campos de índice à consulta de busca.
+ */
+function fachini_busca_join( $join, $consulta ) {
+	if ( ! $consulta->is_main_query() || ! $consulta->is_search() ) {
+		return $join;
+	}
+	global $wpdb;
+	$join .= " LEFT JOIN {$wpdb->postmeta} fbnorm ON ( fbnorm.post_id = {$wpdb->posts}.ID AND fbnorm.meta_key = '" . esc_sql( FACHINI_BUSCA_META_NORM ) . "' ) ";
+	$join .= " LEFT JOIN {$wpdb->postmeta} fbsq ON ( fbsq.post_id = {$wpdb->posts}.ID AND fbsq.meta_key = '" . esc_sql( FACHINI_BUSCA_META_SQUASH ) . "' ) ";
+	return $join;
+}
+
+/**
+ * Substitui a condição de busca padrão pela nossa, sobre o índice.
+ *
+ * Casa se: (a) todas as palavras do termo aparecem no índice OU no título; ou
+ * (b) o termo "espremido" (sem separadores, quando tem número) aparece na
+ * versão espremida do índice — é o que faz os códigos baterem.
+ */
+function fachini_busca_where( $search, $consulta ) {
+	if ( ! $consulta->is_main_query() || ! $consulta->is_search() ) {
+		return $search;
+	}
+
+	global $wpdb;
+	$norm = fachini_busca_normaliza( (string) $consulta->get( 's' ) );
+	if ( '' === $norm ) {
+		return $search; // Busca vazia: mantém o comportamento padrão (lista tudo).
+	}
+
+	$squash    = str_replace( ' ', '', $norm );
+	$stopwords = fachini_busca_stopwords();
+	$tokens    = array_filter(
+		explode( ' ', $norm ),
+		function ( $t ) use ( $stopwords ) {
+			return strlen( $t ) >= 2 && ! in_array( $t, $stopwords, true );
+		}
+	);
+
+	$ors = array();
+
+	if ( $tokens ) {
+		$ands = array();
+		foreach ( $tokens as $token ) {
+			$like   = '%' . $wpdb->esc_like( $token ) . '%';
+			$ands[] = $wpdb->prepare( "( fbnorm.meta_value LIKE %s OR {$wpdb->posts}.post_title LIKE %s )", $like, $like );
+		}
+		$ors[] = '( ' . implode( ' AND ', $ands ) . ' )';
+	}
+
+	if ( strlen( $squash ) >= 3 && preg_match( '/[0-9]/', $squash ) ) {
+		$ors[] = $wpdb->prepare( 'fbsq.meta_value LIKE %s', '%' . $wpdb->esc_like( $squash ) . '%' );
+	}
+
+	if ( ! $ors ) {
+		return $search;
+	}
+
+	return ' AND ( ' . implode( ' OR ', $ors ) . ' ) ';
 }
